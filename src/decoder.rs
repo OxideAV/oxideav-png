@@ -618,7 +618,7 @@ pub(crate) fn validate_ancillary_ordering(chunks: &[crate::chunk::ChunkRef<'_>])
 /// * W3C PNG3 §5.6 Table 7 ("Chunk ordering rules") — the per-chunk
 ///   placement constraints are normative ("Chunks higher up shall
 ///   appear before chunks lower down"). The four ordering buckets are
-///   enforced by [`OrderTracker`] as the chunk walk crosses the first
+///   enforced by `OrderTracker` as the chunk walk crosses the first
 ///   `PLTE` and the first `IDAT`.
 pub fn parse_metadata(buf: &[u8]) -> Result<PngMetadata> {
     let chunks = parse_all_chunks(buf)?;

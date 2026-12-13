@@ -696,7 +696,7 @@ fn crc_tables() -> &'static CrcTables {
 
 /// PNG CRC32 (IEEE 802.3 polynomial, start with 0xFFFFFFFF, invert result).
 ///
-/// Uses the slice-by-[`CRC_SLICES`] algorithm: `CRC_SLICES` input bytes are
+/// Uses the slice-by-`CRC_SLICES` algorithm: `CRC_SLICES` input bytes are
 /// consumed per iteration through independent tables and combined with XOR,
 /// which exposes far more instruction-level parallelism than the
 /// byte-at-a-time recurrence while producing bit-identical output. Buffers
@@ -720,7 +720,7 @@ pub const CRC32_INIT: u32 = 0xFFFF_FFFF;
 /// `crc32(a ++ b)` equals
 /// `crc32_update(crc32_update(CRC32_INIT, a), b) ^ 0xFFFF_FFFF`.
 ///
-/// Uses the slice-by-[`CRC_SLICES`] algorithm (see [`crc32`]); the register
+/// Uses the slice-by-`CRC_SLICES` algorithm (see [`crc32`]); the register
 /// is *not* inverted here so the state can be threaded across calls.
 pub fn crc32_update(mut c: u32, bytes: &[u8]) -> u32 {
     let tables = crc_tables();

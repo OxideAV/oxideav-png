@@ -265,7 +265,7 @@
 //!   for "language unspecified"; the codec stores it as a `String` and
 //!   does not validate against the IANA language-subtag registry
 //!   (offline-only, and the spec frames it as `should`). The
-//!   translated keyword and text are UTF-8 [rfc3629] and "neither
+//!   translated keyword and text are UTF-8 [RFC 3629](https://www.rfc-editor.org/rfc/rfc3629) and "neither
 //!   shall contain a zero byte" (§11.3.3.4 ¶3) — the codec validates
 //!   UTF-8 round-tripping (a `String` already enforces it) and rejects
 //!   embedded `NUL` on parse. The text is not `NUL`-terminated; its
