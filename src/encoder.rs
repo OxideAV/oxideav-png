@@ -1,8 +1,8 @@
 //! PNG + APNG encoder.
 //!
 //! The standalone API ([`encode`]) takes a single [`PngImage`] and
-//! emits a full standalone PNG file. The [`crate::registry`]-gated
-//! [`Encoder`](oxideav_core::Encoder) trait impl wraps these
+//! emits a full standalone PNG file. The `crate::registry`-gated
+//! `Encoder` trait impl wraps these
 //! free-standing functions: it accepts a single video frame per
 //! `send_frame` and emits a full PNG on the first `receive_packet`. If
 //! multiple frames are submitted (`frame_rate` set, or multiple

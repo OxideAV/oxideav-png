@@ -3,7 +3,7 @@
 //!
 //! When the `registry` feature is enabled, [`PngError`] gains a
 //! `From<PngError> for oxideav_core::Error` impl (defined in
-//! [`crate::registry`]) so the trait-side surface (`Decoder` /
+//! `crate::registry`) so the trait-side surface (`Decoder` /
 //! `Encoder` / `Demuxer` / `Muxer`) can keep returning
 //! `oxideav_core::Result<T>` while the underlying decode/encode
 //! functions stay framework-free.

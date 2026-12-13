@@ -44,12 +44,21 @@
 //!
 //! # Framework use
 //!
-//! With the default-on `registry` feature, [`register`] installs the
-//! `png` codec and the PNG / APNG container into an
-//! `oxideav_core::RuntimeContext`; [`make_decoder`] / [`make_encoder`]
-//! are the factories, and `From<PngImage> for VideoFrame` /
-//! [`PngImage::from_video_frame`] convert between the two worlds. The
-//! trait-side `Decoder` / `Encoder` call the standalone functions.
+#![cfg_attr(
+    feature = "registry",
+    doc = r#"
+With the default-on `registry` feature, [`register`] installs the
+`png` codec and the PNG / APNG container into an
+`oxideav_core::RuntimeContext`; [`make_decoder`] / [`make_encoder`]
+are the factories, and `From<PngImage> for VideoFrame` /
+[`PngImage::from_video_frame`] convert between the two worlds. The
+trait-side `Decoder` / `Encoder` call the standalone functions.
+"#
+)]
+#![cfg_attr(
+    not(feature = "registry"),
+    doc = "Enable `registry` for PNG and APNG containers, codec factories and conversions between [`PngImage`] and framework frames."
+)]
 //!
 //! # Supported layouts
 //!

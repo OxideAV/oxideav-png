@@ -11,7 +11,7 @@
 //! * [`Frame`] — one entry of [`crate::decode_all`] (APNG).
 //! * [`ImageInfo`] — what [`crate::info`] reads from the header walk.
 //!
-//! When the `registry` feature is enabled, [`crate::registry`] adds the
+//! When the `registry` feature is enabled, `crate::registry` adds the
 //! `From<PngImage> for oxideav_core::VideoFrame` conversion and its
 //! inverse so the framework `Decoder` / `Encoder` are thin adapters
 //! over the same functions.
@@ -24,7 +24,7 @@ use crate::metadata::Trns;
 /// Pixel layouts the standalone `oxideav-png` API can produce / consume.
 ///
 /// Variant names mirror `oxideav_core::PixelFormat` exactly, so the
-/// [`crate::registry`] conversion layer is a 1:1 match-and-rebuild
+/// `crate::registry` conversion layer is a 1:1 match-and-rebuild
 /// rather than a re-pack. Every PNG layout is packed (one plane).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
