@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.16](https://github.com/OxideAV/oxideav-png/compare/v0.1.15...v0.1.16) - 2026-12-24
+
+### Other
+
+- Move libpng interop to dlsym 0.2 and clean up the fuzz targets
+
 ## [0.1.15](https://github.com/OxideAV/oxideav-png/compare/v0.1.14...v0.1.15) - 2026-12-13
 
 ### Other
