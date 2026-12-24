@@ -18,7 +18,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
 
-    let frame = rgba_video_frame(width, height, rgba);
+    let frame = rgba_video_frame(width, rgba);
     let encoded = encode_single(&frame, width, height, PixelFormat::Rgba, &[])
         .expect("oxideav-png encoding failed");
     let decoded = libpng::decode_to_rgba(&encoded).expect("libpng decoding failed");
@@ -49,7 +49,7 @@ fn image_from_fuzz_input(data: &[u8]) -> Option<(u32, u32, &[u8])> {
     Some((width as u32, height as u32, rgba))
 }
 
-fn rgba_video_frame(width: u32, height: u32, rgba: &[u8]) -> VideoFrame {
+fn rgba_video_frame(width: u32, rgba: &[u8]) -> VideoFrame {
     VideoFrame {
         pts: None,
         planes: vec![VideoPlane {
@@ -63,8 +63,10 @@ fn assert_rgba_allow_transparent_rgb_differences(expected: &[u8], actual: &[u8])
     assert_eq!(actual.len(), expected.len(), "decoded RGBA length mismatch");
 
     for (pixel_index, (expected, actual)) in expected
-        .chunks_exact(4)
-        .zip(actual.chunks_exact(4))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(actual.as_chunks::<4>().0)
         .enumerate()
     {
         if expected[3] == 0 {

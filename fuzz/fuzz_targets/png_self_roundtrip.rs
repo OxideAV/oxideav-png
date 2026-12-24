@@ -12,7 +12,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
 
-    let frame = rgba_video_frame(width, height, rgba);
+    let frame = rgba_video_frame(width, rgba);
     let encoded =
         encode_single(&frame, width, height, PixelFormat::Rgba, &[]).expect("PNG encode failed");
     let decoded = decode_png_to_frame(&encoded, None).expect("PNG decode failed");
@@ -52,7 +52,7 @@ fn image_from_fuzz_input(data: &[u8]) -> Option<(u32, u32, &[u8])> {
     Some((width as u32, height as u32, rgba))
 }
 
-fn rgba_video_frame(width: u32, height: u32, rgba: &[u8]) -> VideoFrame {
+fn rgba_video_frame(width: u32, rgba: &[u8]) -> VideoFrame {
     VideoFrame {
         pts: None,
         planes: vec![VideoPlane {

@@ -45,7 +45,7 @@ registry = ["dep:oxideav-core"]
 # libpng interop for the external roundtrip test (tests/external_roundtrip.rs).
 # Loaded via dlopen at test time — no `*-sys` crate, no libpng source pulled
 # into the workspace. The test skips silently when libpng isn't installed.
-dlsym = "0.0.2"
+dlsym = "0.2.1"
 
 # Hostile-input tests (tests/hostile_inflate.rs) craft zlib bodies that
 # inflate past the crate's decompression bounds; they use the same

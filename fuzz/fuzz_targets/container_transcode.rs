@@ -69,7 +69,10 @@ fn repair(data: &[u8]) -> Vec<u8> {
     out
 }
 
-fn demux(ctx: &RuntimeContext, file: &[u8]) -> Option<(StreamInfo, Vec<(String, String)>, Vec<Packet>)> {
+/// A demuxed file: its stream, its metadata pairs and its packets.
+type Demuxed = (StreamInfo, Vec<(String, String)>, Vec<Packet>);
+
+fn demux(ctx: &RuntimeContext, file: &[u8]) -> Option<Demuxed> {
     let mut dm = ctx
         .containers
         .open_demuxer("png", Box::new(Cursor::new(file.to_vec())), &ctx.codecs)

@@ -7,7 +7,7 @@
 //!
 //! Where `apng_frame_walk` mutates a *pre-built* APNG byte stream, this
 //! target funnels the mutation budget into the *encoder's* fcTL-emission
-//! + fdAT-framing path: the sub-region width/height the encoder must
+//! and fdAT-framing path: the sub-region width/height the encoder must
 //! compress against a synthetic per-frame IHDR, the `x_offset` /
 //! `y_offset` bounds-check, the separate-default-image vs
 //! first-frame-is-default branch, and the contiguous sequence-number
@@ -75,16 +75,16 @@ fuzz_target!(|data: &[u8]| {
 
     // Any Ok encode must re-decode without panic, and its frame count
     // must equal the number of submitted frames.
-    if let Ok(bytes) = result {
-        if let Ok(anim) = decode_apng(&bytes) {
-            assert_eq!(
-                anim.frames.len(),
-                specs.len(),
-                "decoded frame count != submitted frame count"
-            );
-            assert_eq!(anim.width, canvas_w);
-            assert_eq!(anim.height, canvas_h);
-        }
+    if let Ok(bytes) = result
+        && let Ok(anim) = decode_apng(&bytes)
+    {
+        assert_eq!(
+            anim.frames.len(),
+            specs.len(),
+            "decoded frame count != submitted frame count"
+        );
+        assert_eq!(anim.width, canvas_w);
+        assert_eq!(anim.height, canvas_h);
     }
 });
 

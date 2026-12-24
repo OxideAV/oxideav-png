@@ -15,7 +15,7 @@ oxideav-core = "0.1"
 # `dlopen`s the system-installed libpng at startup. No `*-sys` crate,
 # no libpng source pulled into the dep tree. Harnesses skip silently
 # when libpng isn't installed (see fuzz/src/lib.rs).
-dlsym = "0.0.2"
+dlsym = "0.2.1"
 
 [dependencies.oxideav-png]
 path = ".."

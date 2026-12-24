@@ -63,8 +63,10 @@ fn assert_rgba_allow_transparent_rgb_differences(expected: &[u8], actual: &[u8])
     assert_eq!(actual.len(), expected.len(), "decoded RGBA length mismatch");
 
     for (pixel_index, (expected, actual)) in expected
-        .chunks_exact(4)
-        .zip(actual.chunks_exact(4))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(actual.as_chunks::<4>().0)
         .enumerate()
     {
         if expected[3] == 0 {
