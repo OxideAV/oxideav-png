@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.17](https://github.com/OxideAV/oxideav-png/compare/v0.1.16...v0.1.17) - 2026-12-27
+
+### Other
+
+- Document animation layers, loop count and background colour
+- APNG frames as layers: decoder option, encoder records, background colour
+- animation frames through the registry, with allocation counts
+
 ### Added
 
 - Animation layers through the registry. The decoder option `layers`
