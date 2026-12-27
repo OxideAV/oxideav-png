@@ -23,7 +23,7 @@ exclude = ["/tests", "/fuzz"]
 # contract (`probe` / `info` / `decode*` / `encode*`, `PngImage`,
 # `PngError`, …) plus the APNG / metadata depth API and never references
 # `oxideav-core`.
-oxideav-core = { version = "0.1", optional = true }
+oxideav-core = { version = "0.3", optional = true }
 
 # `compcol` (Karpelès Lab's compression collection, the workspace-wide
 # DEFLATE/zlib provider) handles the RFC 1950/1951 framing for IDAT /
