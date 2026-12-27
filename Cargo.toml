@@ -90,3 +90,8 @@ harness = false
 [[bench]]
 name = "throughput"
 harness = false
+
+[[bench]]
+name = "layers"
+harness = false
+required-features = ["registry"]
