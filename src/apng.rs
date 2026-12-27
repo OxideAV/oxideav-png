@@ -246,6 +246,72 @@ impl Fctl {
     }
 }
 
+/// Whether playing `frames` (the `fcTL` records of an animation, in
+/// order) on a `canvas_width × canvas_height` output buffer ever shows
+/// a pixel no frame has drawn — a pixel still in the buffer's cleared
+/// state, "fully transparent black" (W3C PNG3 §4.9.3, §11.3.6.2).
+///
+/// The answer is for frames whose own pixels cannot be fully
+/// transparent (a colour type without alpha and no `tRNS` entry or key
+/// that could stand for the cleared state): for those, a frame hides
+/// everything under its region whatever its `blend_op`, so the only
+/// transparency a viewer can see is the cleared buffer itself. It is
+/// what decides whether the composited pictures of such an animation
+/// need an alpha channel the file's colour type does not have.
+///
+/// The buffer is cleared before the first frame, so the walk keeps one
+/// rectangle — the part of the buffer that may still be cleared when
+/// the next frame is drawn:
+///
+/// * before the first frame it is the whole canvas;
+/// * a frame whose region does not contain that rectangle is shown
+///   with cleared pixels around or beside it: the answer is `true`;
+/// * otherwise the frame covers it, and its `dispose_op` gives the
+///   rectangle for the next frame: none for `APNG_DISPOSE_OP_NONE`,
+///   the frame's own region for `APNG_DISPOSE_OP_BACKGROUND`, and the
+///   rectangle as it was for `APNG_DISPOSE_OP_PREVIOUS` (the region
+///   goes back to what it held, cleared part included; on the first
+///   frame that is the cleared canvas, the §11.3.6.2 rule that reads
+///   it as `APNG_DISPOSE_OP_BACKGROUND`).
+///
+/// So an animation shows the cleared buffer when its first frame is
+/// smaller than the canvas, or when a frame disposed of to background
+/// (or a first frame disposed of to previous) is followed by a frame
+/// that does not cover its region. Every play starts from a cleared
+/// buffer and walks the same frames, so one walk answers for all of
+/// them; the last frame's disposal is never seen. The walk is exact
+/// and costs one comparison per frame.
+pub fn shows_cleared_canvas(
+    canvas_width: u32,
+    canvas_height: u32,
+    frames: impl IntoIterator<Item = Fctl>,
+) -> bool {
+    // (left, top, right, bottom), exclusive ends, in u64 so a hostile
+    // offset + extent cannot wrap.
+    type Rect = (u64, u64, u64, u64);
+    let region = |f: &Fctl| -> Rect {
+        let (x, y) = (u64::from(f.x_offset), u64::from(f.y_offset));
+        (x, y, x + u64::from(f.width), y + u64::from(f.height))
+    };
+    let mut cleared: Option<Rect> = Some((0, 0, u64::from(canvas_width), u64::from(canvas_height)));
+    for (i, f) in frames.into_iter().enumerate() {
+        let r = region(&f);
+        if let Some(c) = cleared {
+            let empty = c.0 >= c.2 || c.1 >= c.3;
+            if !empty && !(r.0 <= c.0 && r.1 <= c.1 && r.2 >= c.2 && r.3 >= c.3) {
+                return true;
+            }
+        }
+        cleared = match f.dispose_op {
+            Disposal::None => None,
+            Disposal::Background => Some(r),
+            Disposal::Previous if i == 0 => Some(r),
+            Disposal::Previous => cleared,
+        };
+    }
+    false
+}
+
 /// Which APNG-sequenced chunk a [`SeqChunk`] entry came from. Both `fcTL` and
 /// `fdAT` draw from the single shared sequence per W3C PNG 3rd Edition §4.9.2
 /// ("Both chunk types share the sequence.").
@@ -449,6 +515,87 @@ mod tests {
                 .validate_within_canvas(u32::MAX, 1)
                 .is_err()
         );
+    }
+
+    fn placed(x: u32, y: u32, w: u32, h: u32, dispose_op: Disposal) -> Fctl {
+        Fctl::new(0, w, h)
+            .with_offset(x, y)
+            .with_dispose_op(dispose_op)
+    }
+
+    #[test]
+    fn full_frames_never_show_the_cleared_canvas() {
+        use Disposal::*;
+        for ops in [[None, None, None], [Background, Previous, Background]] {
+            let frames: Vec<Fctl> = ops.iter().map(|&d| placed(0, 0, 8, 6, d)).collect();
+            assert!(!shows_cleared_canvas(8, 6, frames), "{ops:?}");
+        }
+        assert!(!shows_cleared_canvas(8, 6, []));
+    }
+
+    #[test]
+    fn a_small_first_frame_shows_the_cleared_canvas() {
+        assert!(shows_cleared_canvas(
+            8,
+            6,
+            [placed(1, 0, 7, 6, Disposal::None)]
+        ));
+    }
+
+    #[test]
+    fn regions_over_a_kept_canvas_do_not() {
+        use Disposal::*;
+        // Sprites over a full first frame, left in place or put back.
+        let frames = [
+            placed(0, 0, 8, 6, None),
+            placed(2, 1, 3, 3, None),
+            placed(4, 2, 2, 2, Previous),
+            placed(0, 0, 1, 1, None),
+        ];
+        assert!(!shows_cleared_canvas(8, 6, frames));
+    }
+
+    #[test]
+    fn a_region_cleared_to_background_shows_unless_the_next_frame_covers_it() {
+        use Disposal::*;
+        let shown = [
+            placed(0, 0, 8, 6, None),
+            placed(2, 1, 3, 3, Background),
+            placed(4, 2, 2, 2, None),
+        ];
+        assert!(shows_cleared_canvas(8, 6, shown));
+        // The next frame covers the cleared region exactly, or more.
+        for next in [placed(2, 1, 3, 3, None), placed(1, 0, 6, 5, None)] {
+            let covered = [
+                placed(0, 0, 8, 6, None),
+                placed(2, 1, 3, 3, Background),
+                next,
+            ];
+            assert!(!shows_cleared_canvas(8, 6, covered));
+        }
+        // Disposed of last: nothing is drawn after it in the play, and
+        // the next play starts from a cleared canvas anyway.
+        let last = [placed(0, 0, 8, 6, None), placed(2, 1, 3, 3, Background)];
+        assert!(!shows_cleared_canvas(8, 6, last));
+    }
+
+    #[test]
+    fn previous_puts_a_cleared_region_back() {
+        use Disposal::*;
+        // Frame 1 clears its region, frame 2 covers it and is disposed
+        // of to previous: the region is cleared again under frame 3.
+        let frames = [
+            placed(0, 0, 8, 6, None),
+            placed(2, 1, 3, 3, Background),
+            placed(2, 1, 3, 3, Previous),
+            placed(7, 5, 1, 1, None),
+        ];
+        assert!(shows_cleared_canvas(8, 6, frames));
+        // A first frame disposed of to previous leaves a cleared canvas.
+        let first = [placed(0, 0, 8, 6, Previous), placed(1, 1, 2, 2, None)];
+        assert!(shows_cleared_canvas(8, 6, first));
+        let first_covered = [placed(0, 0, 8, 6, Previous), placed(0, 0, 8, 6, None)];
+        assert!(!shows_cleared_canvas(8, 6, first_covered));
     }
 
     fn fc(seq: u32) -> SeqChunk {

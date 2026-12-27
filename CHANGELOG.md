@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- An animation in a colour type without alpha (greyscale, truecolour,
+  indexed) that shows the cleared output buffer — a first frame
+  smaller than the canvas, or a region disposed of to background that
+  the next frame does not cover — came out of the default (composited)
+  decode with those pixels opaque black. Its composited frames now
+  carry an alpha channel (`Gray8` → `Ya8`, `Gray16Le` → `Ya16Le`,
+  `Rgb24` → `Rgba`, `Rgb48Le` → `Rgba64Le`, `Pal8` → `Rgba`) and the
+  cleared pixels are transparent black, as the same file's `layers`
+  composited by the caller. The layout is decided once per stream from
+  the `fcTL` chunks: the demuxer states it as the stream's
+  `pixel_format`, the decoder follows the stream parameters, and
+  `decode_apng` / `decode_all` apply the same rule. Files that can key
+  the cleared buffer (`tRNS` key, palette entry of alpha 0),
+  animations that never show it, and stills keep their layout and
+  their decode cost.
+
 ## [0.1.17](https://github.com/OxideAV/oxideav-png/compare/v0.1.16...v0.1.17) - 2026-12-27
 
 ### Other
@@ -16,6 +34,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - animation frames through the registry, with allocation counts
 
 ### Added
+
+- `apng::shows_cleared_canvas` and `ApngInfo::composited_pixel_format`:
+  whether an animation shows cleared pixels, and the layout of its
+  composited frames, from the frame controls alone.
+- The registry decoder answers `output_pixel_format` /
+  `output_params`: the layout of its frames, before the first one when
+  the stream's `IHDR` heads the extradata (under `layers` this is the
+  stored layout even where the stream is labelled with the alpha
+  form). `output_params_generation` moves when stills of different
+  layouts are sent to one decoder; an animation never moves it.
+- `layers` bench: truecolour animations (sprites, full canvases) and a
+  truecolour still.
 
 - Animation layers through the registry. The decoder option `layers`
   (default off) hands out each APNG frame as the file's own `fcTL`

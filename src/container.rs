@@ -60,6 +60,20 @@
 //! `time_base`), reduced by the gcd only when they do not, and
 //! approximated at `delay_den = 65535` as a last resort.
 //!
+//! Pixel format: the stream's `pixel_format` is the layout of the
+//! frames the decoder hands out by default, one for the whole stream.
+//! It is the file's own layout (`IHDR` colour type and bit depth) for
+//! a still and for an animation that never shows the cleared output
+//! buffer. An animation that does — a first frame smaller than the
+//! canvas, or a region disposed of to background that the next frame
+//! does not cover — in a colour type that cannot say "transparent" (no
+//! alpha channel, no `tRNS` key, no palette entry of alpha 0) is
+//! labelled with that layout's alpha form (`Rgb24` → `Rgba`, …), and
+//! the decoder composites it with the alpha channel. The demuxer reads
+//! the whole file at open, so every `fcTL` is known before the stream
+//! is described; the packets are unchanged (each still a picture in
+//! the file's colour type).
+//!
 //! The `CodecParameters::extradata` carries the original IHDR bytes plus,
 //! for palettised PNGs, the PLTE and tRNS chunk data concatenated in that
 //! order (layout: `[IHDR (13 bytes)] [PLTE ...] [tRNS ...]`, with length
@@ -176,7 +190,26 @@ fn open_demuxer(
     params.media_type = MediaType::Video;
     params.width = Some(ihdr.width);
     params.height = Some(ihdr.height);
-    params.pixel_format = Some(to_core_pixel_format(ihdr.output_pixel_format()?));
+    // The layout of the frames the decoder hands out. A still, and an
+    // animation that never shows the cleared output buffer, are in the
+    // file's own layout. An animation that does, in a colour type that
+    // cannot say "transparent", is composited with an alpha channel:
+    // the whole file is in hand here, so every `fcTL` is read before
+    // the stream is described and the answer holds for all its frames
+    // (`ApngInfo::composited_pixel_format` has the rule). The decoder
+    // goes by this field.
+    let format = if has_actl {
+        // Read only when the colour type leaves the question open; a
+        // malformed `fcTL` is refused where the frames are split.
+        let fctls = chunks
+            .iter()
+            .filter(|c| c.is_type(b"fcTL"))
+            .filter_map(|c| crate::apng::Fctl::parse(c.data).ok());
+        crate::decoder::composited_pixel_format(&ihdr, plte.as_deref(), trns.as_deref(), fctls)?
+    } else {
+        ihdr.output_pixel_format()?
+    };
+    params.pixel_format = Some(to_core_pixel_format(format));
     params.extradata = extradata;
     // The file's ICC profile / Exif / XMP as stream-level blob records
     // (the decoder attaches the same records to every frame).

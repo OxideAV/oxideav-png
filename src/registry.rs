@@ -720,6 +720,11 @@ pub struct DecoderOptions {
     /// canvas; a frame's plane holds the record's size. A still, and
     /// the default image of a packet that is a whole file, come out as
     /// they do without the option, with no record.
+    ///
+    /// Layers are in the layout the file stores them in (its `IHDR`),
+    /// also where the stream's `pixel_format` names the alpha form the
+    /// composited frames would have (see [`PngDecoder`]): the decoder's
+    /// `output_params()` states the layout of the frames it returns.
     pub layers: bool,
 }
 
@@ -765,10 +770,11 @@ pub fn make_decoder(params: &CodecParameters) -> oxideav_core::Result<Box<dyn De
     // The animation canvas: the IHDR the container put first in the
     // extradata (its width × height is the canvas, §11.3.6.2), else the
     // stream geometry.
-    let canvas_size = params
+    let stream_ihdr = params
         .extradata
         .get(..13)
-        .and_then(|b| crate::decoder::Ihdr::parse(b).ok())
+        .and_then(|b| crate::decoder::Ihdr::parse(b).ok());
+    let canvas_size = stream_ihdr
         .map(|h| (h.width, h.height))
         .or(params.width.zip(params.height));
     // Only the decoder's own keys are read: the stream's options may
@@ -780,12 +786,17 @@ pub fn make_decoder(params: &CodecParameters) -> oxideav_core::Result<Box<dyn De
         }
         None => false,
     };
-    Ok(Box::new(PngDecoder {
+    let stream_format = params.pixel_format.and_then(|pf| png_pixel_format(pf).ok());
+    let mut decoder = PngDecoder {
         layers,
         codec_id: params.codec_id.clone(),
         pending: None,
         eof: false,
         canvas_size,
+        stream_format,
+        output_format: None,
+        returned: false,
+        generation: 0,
         canvas: None,
         animation_side: None,
         // The caller's resource caps (`CodecParameters::limits`), on
@@ -794,7 +805,19 @@ pub fn make_decoder(params: &CodecParameters) -> oxideav_core::Result<Box<dyn De
         opts: DecodeOptions::default()
             .with_max_pixels(params.limits.max_pixels_per_frame)
             .with_max_bytes(params.limits.max_alloc_bytes_per_frame),
-    }))
+    };
+    // What the frames will be laid out in, when the stream's header is
+    // at hand: stated before the first frame.
+    decoder.output_format = stream_ihdr
+        .and_then(|h| h.output_pixel_format().ok())
+        .map(|stored| {
+            if layers {
+                stored
+            } else {
+                decoder.canvas_format(stored)
+            }
+        });
+    Ok(Box::new(decoder))
 }
 
 /// PNG `Decoder` trait impl: each `send_packet` carries one full PNG
@@ -813,6 +836,39 @@ pub fn make_decoder(params: &CodecParameters) -> oxideav_core::Result<Box<dyn De
 /// Under the `layers` option ([`DecoderOptions`]) nothing is rendered:
 /// each frame packet comes out as its own `fcTL` rectangle carrying
 /// the `image-layer` record ([`crate::layer`]), and no canvas is kept.
+///
+/// # Pixel format of an animation
+///
+/// One layout for the whole stream, fixed when the decoder is built:
+///
+/// * The canvas is in the layout the frames are stored in (the `IHDR`
+///   colour type and bit depth) — unless the stream's
+///   `CodecParameters::pixel_format` names that layout's alpha form
+///   (`Gray8` → `Ya8`, `Gray16Le` → `Ya16Le`, `Rgb24` / `Pal8` →
+///   `Rgba`, `Rgb48Le` → `Rgba64Le`). Then the canvas has the alpha
+///   channel: frame pixels are drawn opaque (palette entries at their
+///   own alpha) and whatever the animation leaves cleared — around a
+///   first frame smaller than the canvas, in a region disposed of to
+///   background — is transparent black, as §11.3.6.2 has it.
+/// * The container's demuxer names the alpha form exactly when the
+///   file needs it: it has every `fcTL` at open time and applies
+///   [`crate::ApngInfo::composited_pixel_format`]. An animation that
+///   never shows the cleared canvas, and every still, keeps the stored
+///   layout and is decoded exactly as before.
+/// * A decoder built without that word (stream parameters carrying the
+///   stored layout or none) cannot know what later frames will do and
+///   keeps the stored layout for the whole animation: a cleared region
+///   of a layout with no alpha and no `tRNS` key then reads as black.
+/// * Under `layers` the frames are the stored rectangles in the stored
+///   layout, whatever the stream's `pixel_format` says.
+///
+/// [`Decoder::output_params`] states the layout of the frames — before
+/// the first one when the stream's `IHDR` heads the extradata — and is
+/// the word to go by where it differs from the stream's (`layers` on a
+/// stream labelled with the alpha form). An animation never changes it.
+/// Stills of different layouts sent to one decoder do: the answer then
+/// follows the frame just returned and
+/// [`Decoder::output_params_generation`] moves with it.
 pub struct PngDecoder {
     codec_id: CodecId,
     /// [`DecoderOptions::layers`].
@@ -821,6 +877,17 @@ pub struct PngDecoder {
     eof: bool,
     /// Canvas `width × height` from the stream parameters.
     canvas_size: Option<(u32, u32)>,
+    /// `CodecParameters::pixel_format` of the stream, when it is a PNG
+    /// layout: what selects the alpha form of the animation canvas.
+    stream_format: Option<PngPixelFormat>,
+    /// Layout of the frames: of the last one returned, or, before any,
+    /// what the stream's header promises.
+    output_format: Option<PngPixelFormat>,
+    /// A frame has been returned.
+    returned: bool,
+    /// Bumped when a returned frame's layout differs from the previous
+    /// one's ([`Decoder::output_params_generation`]).
+    generation: u64,
     /// The output buffer of the animation being decoded.
     canvas: Option<crate::decoder::ApngCanvas>,
     /// What the first frame packet of the animation says about the
@@ -834,6 +901,27 @@ pub struct PngDecoder {
 }
 
 impl PngDecoder {
+    /// The layout of the animation canvas for frames stored as
+    /// `stored`: its alpha form when the stream's pixel format names
+    /// it, else `stored`.
+    fn canvas_format(&self, stored: PngPixelFormat) -> PngPixelFormat {
+        match (self.stream_format, crate::decoder::alpha_form(stored)) {
+            (Some(asked), Some(with_alpha)) if asked == with_alpha => with_alpha,
+            _ => stored,
+        }
+    }
+
+    /// Record the layout of the frame about to be returned.
+    fn returning(&mut self, format: PngPixelFormat) {
+        if self.output_format != Some(format) {
+            if self.returned {
+                self.generation = self.generation.wrapping_add(1);
+            }
+            self.output_format = Some(format);
+        }
+        self.returned = true;
+    }
+
     /// Decode one packet: a still, or an animation frame rendered onto
     /// the canvas.
     fn decode_packet(&mut self, pkt: &Packet) -> Result<VideoFrame, PngError> {
@@ -854,6 +942,7 @@ impl PngDecoder {
         )?;
         let native = crate::native::blobs_from_chunks(&chunks, &ihdr);
         let Some(fctl) = fctl else {
+            self.returning(image.format);
             return Ok(png_image_into_video_frame(image, pkt.pts, Some(native)));
         };
         if self.layers {
@@ -872,16 +961,23 @@ impl PngDecoder {
             // The canvas size is the stream's word (the file's IHDR),
             // not this packet's: hold it to the limits before the
             // canvas is allocated.
-            self.opts
-                .check(width, height, canvas_ihdr.decoded_plane_bytes()?)?;
+            let format = self.canvas_format(canvas_ihdr.output_pixel_format()?);
+            let bytes = u64::from(width) * u64::from(height) * format.bytes_per_pixel() as u64;
+            self.opts.check(width, height, bytes)?;
             let plte = chunks.iter().find(|c| c.is_type(b"PLTE")).map(|c| c.data);
             let trns = chunks.iter().find(|c| c.is_type(b"tRNS")).map(|c| c.data);
-            self.canvas = Some(crate::decoder::ApngCanvas::new(&canvas_ihdr, plte, trns)?);
+            self.canvas = Some(crate::decoder::ApngCanvas::with_format(
+                &canvas_ihdr,
+                plte,
+                trns,
+                format,
+            )?);
         }
         let canvas = self.canvas.as_mut().expect("canvas built above");
         let shown = canvas.render(&fctl, &image)?;
+        let (format, stored) = (canvas.format(), canvas.is_stored_format());
         let stride = shown.len() / height.max(1) as usize;
-        let mut whole = PngImage::packed(width, height, canvas.format(), stride, shown)?;
+        let mut whole = PngImage::packed(width, height, format, stride, shown)?;
         if fctl.sequence_number == 0 {
             self.animation_side = Some((image.color, image.metadata.clone(), native.clone()));
         }
@@ -891,8 +987,12 @@ impl PngDecoder {
         };
         whole.color = color;
         whole.metadata = metadata;
-        whole.palette = image.palette;
-        whole.transparency = image.transparency;
+        // The palette and the `tRNS` key describe the stored layout.
+        if stored {
+            whole.palette = image.palette;
+            whole.transparency = image.transparency;
+        }
+        self.returning(format);
         Ok(png_image_into_video_frame(whole, pkt.pts, Some(native)))
     }
 
@@ -932,6 +1032,7 @@ impl PngDecoder {
             native = side_native.clone();
         }
         native.push(MetadataBlob::new(LAYER, record_from_fctl(fctl).to_vec()));
+        self.returning(image.format);
         Ok(png_image_into_video_frame(image, pts, Some(native)))
     }
 }
@@ -967,6 +1068,14 @@ impl Decoder for PngDecoder {
         self.canvas = None;
         self.animation_side = None;
         Ok(())
+    }
+
+    fn output_pixel_format(&self) -> Option<PixelFormat> {
+        self.output_format.map(to_core_pixel_format)
+    }
+
+    fn output_params_generation(&self) -> u64 {
+        self.generation
     }
 }
 

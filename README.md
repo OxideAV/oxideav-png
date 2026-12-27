@@ -198,6 +198,40 @@ own size, disposal, blending; the layout is in the `layer` module):
 | disposal unspecified | written as `APNG_DISPOSE_OP_NONE`; reads back as *none* |
 | blending source / over | `blend_op` 0 / 1 |
 
+**Pixel format of an animation.** One layout per stream, decided when
+the file is opened and never changed between frames. The composited
+frames are in the file's own layout (`IHDR` colour type and bit depth),
+with one exception. The output buffer starts "fully transparent black"
+and `dispose_op` background clears a region back to it; a greyscale,
+truecolour or indexed file with no `tRNS` key and no palette entry of
+alpha 0 has no way to write such a pixel. When an animation in such a
+layout *shows* cleared pixels, its composited frames carry an alpha
+channel — `Gray8` → `Ya8`, `Gray16Le` → `Ya16Le`, `Rgb24` → `Rgba`,
+`Rgb48Le` → `Rgba64Le`, `Pal8` → `Rgba` — with drawn pixels opaque
+(palette entries at their own alpha) and cleared ones transparent
+black. It shows cleared pixels when
+
+- the first frame is smaller than the canvas, or
+- a frame disposed of to background (or a first frame disposed of to
+  previous) is followed by a frame that does not cover its region.
+
+That is read from the `fcTL` chunks alone
+(`apng::shows_cleared_canvas`, `ApngInfo::composited_pixel_format`),
+before any pixel is decoded. The demuxer holds the whole file at open,
+so the stream's `pixel_format` already says which it is, and the
+decoder composites in the alpha form exactly when the stream
+parameters it is built from name it. Every other animation, and every
+still, is decoded as before, in the same layout at the same cost. A
+decoder built from parameters that do not name the alpha form (a
+caller feeding frame packets by hand) keeps the file's layout for the
+whole animation, cleared pixels reading as black. `decode_apng` /
+`decode_all` apply the same rule.
+
+With `layers=true` the frames are the stored rectangles in the file's
+own layout whatever the stream's `pixel_format` says; the decoder's
+`output_params()` states the layout of the frames it returns (before
+the first one) and is the word to go by.
+
 APNG cannot place a frame outside its canvas: a record with a negative
 offset, or reaching past the canvas, is an encode error. Background
 disposal clears to fully transparent black, whatever `bKGD` says.

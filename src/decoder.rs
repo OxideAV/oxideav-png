@@ -26,6 +26,11 @@
 //! - colour type 6 / 8-bit  → `Rgba`
 //! - colour type 6 / 16-bit → `Rgba64Le`
 //!
+//! The composited frames of an animation are in the same layout, with
+//! an alpha channel added when the animation shows the cleared output
+//! buffer and the layout has no way to write a transparent pixel
+//! ([`ApngInfo::composited_pixel_format`]).
+//!
 //! Adam7 interlaced streams (IHDR interlace=1) are decoded seven passes at
 //! a time per §A.8 and scattered into the final canvas.
 
@@ -2142,6 +2147,99 @@ impl ApngInfo {
         self.metadata = metadata;
         self
     }
+
+    /// The layout of the composited pictures of this animation — what
+    /// [`decode_apng_info`] hands out and the demuxer states as the
+    /// stream's pixel format: [`Ihdr::output_pixel_format`], or its
+    /// alpha form when the animation shows the cleared output buffer
+    /// and the file's colour type has no way to say "transparent".
+    ///
+    /// The stored layout is kept unless both hold:
+    ///
+    /// * it cannot say "fully transparent": it has no alpha channel,
+    ///   and there is no `tRNS` key (greyscale / truecolour) nor a
+    ///   palette entry of alpha 0 that the cleared output buffer could
+    ///   be written with;
+    /// * playing the frames shows cleared pixels of the output buffer
+    ///   ([`crate::apng::shows_cleared_canvas`]: a first frame smaller
+    ///   than the canvas, or a region disposed of to background that
+    ///   the next frame does not cover).
+    ///
+    /// Then the pictures gain an alpha channel (`Gray8` → `Ya8`,
+    /// `Gray16Le` → `Ya16Le`, `Rgb24` → `Rgba`, `Rgb48Le` → `Rgba64Le`,
+    /// `Pal8` → `Rgba`): every drawn pixel opaque (or at its palette
+    /// alpha), every cleared one transparent black. It is one answer
+    /// for the whole animation, read from the `fcTL` records alone.
+    pub fn composited_pixel_format(&self) -> Result<PngPixelFormat> {
+        composited_pixel_format(
+            &self.ihdr,
+            self.plte.as_deref(),
+            self.trns.as_deref(),
+            self.frames.iter().map(|f| f.fctl),
+        )
+    }
+}
+
+/// The layout a format gains an alpha channel in: `Gray8` → `Ya8`,
+/// `Gray16Le` → `Ya16Le`, `Rgb24` → `Rgba`, `Rgb48Le` → `Rgba64Le`,
+/// and `Pal8` → `Rgba` (the palette looked up). `None` for a layout
+/// that already has one.
+pub(crate) fn alpha_form(format: PngPixelFormat) -> Option<PngPixelFormat> {
+    match format {
+        PngPixelFormat::Gray8 => Some(PngPixelFormat::Ya8),
+        PngPixelFormat::Gray16Le => Some(PngPixelFormat::Ya16Le),
+        PngPixelFormat::Rgb24 | PngPixelFormat::Pal8 => Some(PngPixelFormat::Rgba),
+        PngPixelFormat::Rgb48Le => Some(PngPixelFormat::Rgba64Le),
+        PngPixelFormat::Ya8
+        | PngPixelFormat::Ya16Le
+        | PngPixelFormat::Rgba
+        | PngPixelFormat::Rgba64Le => None,
+    }
+}
+
+/// The pixel layout of an animation's composited pictures, decided
+/// once from what the file states up front: its `IHDR`, `PLTE`, `tRNS`
+/// and the `fcTL` records of its frames (`frames`, in order).
+///
+/// It is [`Ihdr::output_pixel_format`] — the layout of every frame as
+/// stored — unless both hold:
+///
+/// * the stored layout cannot say "fully transparent": it has no alpha
+///   channel, and there is no `tRNS` key (greyscale / truecolour) nor a
+///   palette entry of alpha 0 that the cleared output buffer could be
+///   written with;
+/// * playing the frames shows cleared pixels of the output buffer
+///   ([`crate::apng::shows_cleared_canvas`]: a first frame smaller than
+///   the canvas, or a region disposed of to background that the next
+///   frame does not cover).
+///
+/// Then the composited pictures are in the layout with an alpha
+/// channel added (`Gray8` → `Ya8`, `Gray16Le` → `Ya16Le`, `Rgb24` →
+/// `Rgba`, `Rgb48Le` → `Rgba64Le`, `Pal8` → `Rgba`), every drawn pixel
+/// opaque (or at its palette alpha) and every cleared one transparent
+/// black. One answer for the whole animation: it never changes between
+/// frames.
+pub(crate) fn composited_pixel_format(
+    ihdr: &Ihdr,
+    plte: Option<&[u8]>,
+    trns: Option<&[u8]>,
+    frames: impl IntoIterator<Item = Fctl>,
+) -> Result<PngPixelFormat> {
+    let stored = ihdr.output_pixel_format()?;
+    let Some(with_alpha) = alpha_form(stored) else {
+        return Ok(stored);
+    };
+    let plte_len = plte.map(|p| p.len()).unwrap_or(0);
+    let can_clear = match TransparencyKey::derive(ihdr, stored, trns, plte_len) {
+        TransparencyKey::None => false,
+        TransparencyKey::Palette(alpha) => alpha.contains(&0),
+        _ => true,
+    };
+    if !can_clear && crate::apng::shows_cleared_canvas(ihdr.width, ihdr.height, frames) {
+        Ok(with_alpha)
+    } else {
+        Ok(stored)
+    }
 }
 
 #[derive(Debug)]
@@ -2455,7 +2553,9 @@ impl TransparencyKey {
     /// palette index whose alpha is 0, or the keyed gray / RGB sample.
     /// Without one the format cannot represent transparency at all and
     /// the closest it has — all-zero (black, palette index 0) — stands
-    /// in.
+    /// in; an animation that shows such pixels is composited in the
+    /// alpha form of the layout instead when the caller asks for it
+    /// ([`composited_pixel_format`]).
     fn clear_pixel(&self, bpp: usize) -> Vec<u8> {
         match self {
             Self::None => vec![0; bpp],
@@ -2483,7 +2583,15 @@ impl TransparencyKey {
 pub(crate) struct ApngCanvas {
     width: u32,
     height: u32,
+    /// Layout of the frames as stored.
+    frame_format: PngPixelFormat,
+    /// Layout of the buffer: `frame_format`, or its alpha form.
     format: PngPixelFormat,
+    /// How a frame row becomes a buffer row when the buffer has the
+    /// alpha channel the frames lack.
+    widen: Option<Widen>,
+    /// One widened frame row (empty when `widen` is `None`).
+    row: Vec<u8>,
     bpp: usize,
     stride: usize,
     trns_key: TransparencyKey,
@@ -2499,8 +2607,50 @@ impl ApngCanvas {
     /// layout every frame of the stream decodes to (each frame inherits
     /// the IHDR colour type and bit depth, §11.3.6.3; `PLTE` / `tRNS`
     /// give the transparency key of the alpha-less formats).
-    pub(crate) fn new(canvas: &Ihdr, plte: Option<&[u8]>, trns: Option<&[u8]>) -> Result<Self> {
-        let format = canvas.output_pixel_format()?;
+    ///
+    /// The buffer is in `format`: the layout of the frames
+    /// ([`Ihdr::output_pixel_format`]) or its alpha form
+    /// ([`alpha_form`]), in which every frame pixel is drawn opaque (a
+    /// palette entry at its own alpha) and the cleared buffer is
+    /// transparent black. See [`composited_pixel_format`] for when the
+    /// second is called for.
+    pub(crate) fn with_format(
+        canvas: &Ihdr,
+        plte: Option<&[u8]>,
+        trns: Option<&[u8]>,
+        format: PngPixelFormat,
+    ) -> Result<Self> {
+        let frame_format = canvas.output_pixel_format()?;
+        if format != frame_format {
+            if alpha_form(frame_format) != Some(format) {
+                return Err(Error::invalid(format!(
+                    "APNG: a {frame_format:?} animation cannot be composited as {format:?}"
+                )));
+            }
+            let widen = Widen::new(frame_format, plte, trns);
+            let bpp = format.bytes_per_pixel();
+            let stride = (canvas.width as usize)
+                .checked_mul(bpp)
+                .ok_or_else(|| Error::invalid("APNG: canvas row size overflows"))?;
+            let len = stride
+                .checked_mul(canvas.height as usize)
+                .ok_or_else(|| Error::invalid("APNG: canvas size overflows"))?;
+            return Ok(Self {
+                width: canvas.width,
+                height: canvas.height,
+                frame_format,
+                format,
+                widen: Some(widen),
+                row: vec![0; stride],
+                bpp,
+                stride,
+                // The buffer has its own alpha: no key, cleared to zero.
+                trns_key: TransparencyKey::None,
+                clear: vec![0; bpp],
+                buffer: vec![0u8; len],
+                drawn: 0,
+            });
+        }
         let bpp = format.bytes_per_pixel();
         let stride = (canvas.width as usize)
             .checked_mul(bpp)
@@ -2516,7 +2666,10 @@ impl ApngCanvas {
         Ok(Self {
             width: canvas.width,
             height: canvas.height,
+            frame_format,
             format,
+            widen: None,
+            row: Vec::new(),
             bpp,
             stride,
             trns_key,
@@ -2531,6 +2684,12 @@ impl ApngCanvas {
         self.format
     }
 
+    /// `true` when the buffer is in the layout of the frames as stored
+    /// (their palette and `tRNS` key describe its pixels too).
+    pub(crate) fn is_stored_format(&self) -> bool {
+        self.widen.is_none()
+    }
+
     /// Draw `frame` (decoded at its `fctl.width × fctl.height`, in the
     /// canvas layout) into the buffer and return the buffer as shown
     /// for this frame; the frame's region is then disposed of so the
@@ -2539,7 +2698,7 @@ impl ApngCanvas {
         // §11.3.6.2: the region "may not fall outside of the default
         // image" — rejected rather than clipped.
         fctl.validate_within_canvas(self.width, self.height)?;
-        if frame.format() != self.format
+        if frame.format() != self.frame_format
             || frame.width() != fctl.width
             || frame.height() != fctl.height
         {
@@ -2550,7 +2709,7 @@ impl ApngCanvas {
                 frame.format(),
                 fctl.width,
                 fctl.height,
-                self.format
+                self.frame_format
             )));
         }
         // "If the first fcTL chunk uses a dispose_op of
@@ -2588,16 +2747,38 @@ impl ApngCanvas {
         };
         let src_stride = frame.stride();
         let src = frame.data();
-        for row in 0..h {
-            let s = &src[row * src_stride..row * src_stride + run];
-            let at = (y + row) * self.stride + x * self.bpp;
-            let d = &mut self.buffer[at..at + run];
-            match blend {
-                // "all color components of the frame, including alpha,
-                // overwrite the current contents of the frame's output
-                // buffer region."
-                Blend::Source => d.copy_from_slice(s),
-                Blend::Over => blend_over_row(d, s, self.format, &self.trns_key),
+        if let Some(widen) = &self.widen {
+            // Frames without alpha drawn into a buffer that has it:
+            // each row is widened, then drawn by the same two rules. A
+            // frame whose pixels are all opaque replaces the region
+            // under either blend mode.
+            let src_run = w * self.frame_format.bytes_per_pixel();
+            let blend = if widen.opaque() { Blend::Source } else { blend };
+            for row in 0..h {
+                let s = &src[row * src_stride..row * src_stride + src_run];
+                let at = (y + row) * self.stride + x * self.bpp;
+                let d = &mut self.buffer[at..at + run];
+                match blend {
+                    Blend::Source => widen.row(s, d)?,
+                    Blend::Over => {
+                        let wide = &mut self.row[..run];
+                        widen.row(s, wide)?;
+                        blend_over_row(d, wide, self.format, &self.trns_key);
+                    }
+                }
+            }
+        } else {
+            for row in 0..h {
+                let s = &src[row * src_stride..row * src_stride + run];
+                let at = (y + row) * self.stride + x * self.bpp;
+                let d = &mut self.buffer[at..at + run];
+                match blend {
+                    // "all color components of the frame, including alpha,
+                    // overwrite the current contents of the frame's output
+                    // buffer region."
+                    Blend::Source => d.copy_from_slice(s),
+                    Blend::Over => blend_over_row(d, s, self.format, &self.trns_key),
+                }
             }
         }
         let shown = self.buffer.clone();
@@ -2626,6 +2807,97 @@ impl ApngCanvas {
         }
         self.drawn += 1;
         Ok(shown)
+    }
+}
+
+/// A frame row in a layout without alpha, written as a row of that
+/// layout's alpha form ([`alpha_form`]).
+#[derive(Clone, Debug)]
+enum Widen {
+    /// `Gray8` → `Ya8`.
+    Gray8,
+    /// `Gray16Le` → `Ya16Le`.
+    Gray16,
+    /// `Rgb24` → `Rgba`.
+    Rgb24,
+    /// `Rgb48Le` → `Rgba64Le`.
+    Rgb48,
+    /// `Pal8` → `Rgba`: the `[r, g, b, a]` of each palette entry, and
+    /// whether every entry is opaque.
+    Palette(Vec<[u8; 4]>, bool),
+}
+
+impl Widen {
+    fn new(frame_format: PngPixelFormat, plte: Option<&[u8]>, trns: Option<&[u8]>) -> Self {
+        match frame_format {
+            PngPixelFormat::Gray8 => Self::Gray8,
+            PngPixelFormat::Gray16Le => Self::Gray16,
+            PngPixelFormat::Rgb48Le => Self::Rgb48,
+            PngPixelFormat::Pal8 => {
+                let palette = Palette::from_rgb(plte.unwrap_or(&[]), trns);
+                let opaque = !palette.has_alpha();
+                Self::Palette(palette.entries, opaque)
+            }
+            _ => Self::Rgb24,
+        }
+    }
+
+    /// `true` when no widened pixel can be anything but opaque.
+    fn opaque(&self) -> bool {
+        !matches!(self, Self::Palette(_, false))
+    }
+
+    /// Widen the frame row `src` into `dst` (the same pixel count).
+    fn row(&self, src: &[u8], dst: &mut [u8]) -> Result<()> {
+        match self {
+            Self::Gray8 => {
+                for (d, &g) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
+                    *d = [g, 255];
+                }
+            }
+            Self::Gray16 => {
+                for (d, g) in dst
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(src.as_chunks::<2>().0)
+                {
+                    *d = [g[0], g[1], 255, 255];
+                }
+            }
+            Self::Rgb24 => {
+                for (d, s) in dst
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(src.as_chunks::<3>().0)
+                {
+                    *d = [s[0], s[1], s[2], 255];
+                }
+            }
+            Self::Rgb48 => {
+                for (d, s) in dst
+                    .as_chunks_mut::<8>()
+                    .0
+                    .iter_mut()
+                    .zip(src.as_chunks::<6>().0)
+                {
+                    d[..6].copy_from_slice(s);
+                    d[6..].fill(255);
+                }
+            }
+            Self::Palette(entries, _) => {
+                for (d, &i) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+                    *d = *entries.get(usize::from(i)).ok_or_else(|| {
+                        Error::invalid(format!(
+                            "PNG: palette index {i} out of bounds (PLTE has {} entries)",
+                            entries.len()
+                        ))
+                    })?;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -2731,7 +3003,12 @@ fn blend_over_row(dst: &mut [u8], src: &[u8], format: PngPixelFormat, key: &Tran
 
 /// Composite the parsed APNG `info` into per-frame canvases.
 pub fn decode_apng_info(info: &ApngInfo) -> Result<ApngImage> {
-    let mut canvas = ApngCanvas::new(&info.ihdr, info.plte.as_deref(), info.trns.as_deref())?;
+    let mut canvas = ApngCanvas::with_format(
+        &info.ihdr,
+        info.plte.as_deref(),
+        info.trns.as_deref(),
+        info.composited_pixel_format()?,
+    )?;
     let mut out_frames: Vec<ApngFrameImage> = Vec::new();
 
     for frame in &info.frames {
@@ -2758,6 +3035,13 @@ pub fn decode_apng_info(info: &ApngInfo) -> Result<ApngImage> {
             info.trns.as_deref(),
         )?;
         let shown = canvas.render(&frame.fctl, &sub_frame)?;
+        // The palette and the `tRNS` key describe the pixels of the
+        // stored layout only.
+        let (palette, transparency) = if canvas.is_stored_format() {
+            (sub_frame.palette.clone(), sub_frame.transparency.clone())
+        } else {
+            (None, None)
+        };
         let img = PngImage::packed(
             info.ihdr.width,
             info.ihdr.height,
@@ -2765,8 +3049,8 @@ pub fn decode_apng_info(info: &ApngInfo) -> Result<ApngImage> {
             canvas.stride,
             shown,
         )?
-        .with_palette(sub_frame.palette.clone())
-        .with_transparency(sub_frame.transparency.clone())
+        .with_palette(palette)
+        .with_transparency(transparency)
         .with_color(info.color)
         .with_metadata(info.metadata.clone());
         let delay = frame.fctl.delay_centiseconds().max(1);
