@@ -185,6 +185,39 @@ fn animation(layers: &[Layer]) -> Vec<u8> {
     encode_apng_frames(CANVAS, CANVAS, None, &frames, 0).unwrap()
 }
 
+/// The colour samples of an RGBA picture.
+fn rgb_of(rgba: &[u8]) -> Vec<u8> {
+    rgba.as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|p| [p[0], p[1], p[2]])
+        .collect()
+}
+
+/// [`animation`] with the alpha channel dropped: a colour type 2 file.
+fn animation_rgb(layers: &[Layer]) -> Vec<u8> {
+    let frames: Vec<ApngFrameSpec> = layers
+        .iter()
+        .map(|(x, y, w, h, dispose, blend, data)| {
+            let image = PngImage::packed(
+                *w,
+                *h,
+                PngPixelFormat::Rgb24,
+                (*w * 3) as usize,
+                rgb_of(data),
+            )
+            .unwrap();
+            ApngFrameSpec::new(image)
+                .with_x_offset(*x)
+                .with_y_offset(*y)
+                .with_delay_num(4)
+                .with_dispose_op(*dispose)
+                .with_blend_op(*blend)
+        })
+        .collect();
+    encode_apng_frames(CANVAS, CANVAS, None, &frames, 0).unwrap()
+}
+
 /// Demux `file` and decode every packet; the bytes of all planes.
 fn decode_all(ctx: &RuntimeContext, file: &[u8], layers: bool) -> usize {
     let mut dm = ctx
@@ -265,6 +298,50 @@ fn main() {
     row(
         "demux + decode, `layers`",
         layered.then(|| measure(|| decode_all(&ctx, &file, true))),
+    );
+
+    // The same frames without an alpha channel (colour type 2). The
+    // sprites leave cleared regions showing, so the composited canvas
+    // carries alpha; full-canvas frames cannot, and neither can a still:
+    // those two stay in the file's own layout.
+    let opaque_sprites = animation_rgb(&layers);
+    row(
+        "RGB sprites: demux + decode, composited",
+        Some(measure(|| decode_all(&ctx, &opaque_sprites, false))),
+    );
+    row(
+        "RGB sprites: demux + decode, `layers`",
+        Some(measure(|| decode_all(&ctx, &opaque_sprites, true))),
+    );
+    let whole: Vec<Layer> = (0..FRAMES)
+        .map(|i| {
+            let dispose =
+                [Disposal::None, Disposal::Background, Disposal::Previous][(i % 3) as usize];
+            let blend = [Blend::Over, Blend::Source][(i % 2) as usize];
+            let data = picture(CANVAS, CANVAS, i, false);
+            (0, 0, CANVAS, CANVAS, dispose, blend, data)
+        })
+        .collect();
+    let opaque_whole = animation_rgb(&whole);
+    row(
+        "RGB full canvases: demux + decode, composited",
+        Some(measure(|| decode_all(&ctx, &opaque_whole, false))),
+    );
+    let still = oxideav_png::encode(
+        &PngImage::packed(
+            CANVAS,
+            CANVAS,
+            PngPixelFormat::Rgb24,
+            (CANVAS * 3) as usize,
+            rgb_of(&picture(CANVAS, CANVAS, 0, false)),
+        )
+        .unwrap(),
+        &oxideav_png::EncodeOptions::default(),
+    )
+    .unwrap();
+    row(
+        "RGB still: demux + decode (one frame)",
+        Some(measure(|| decode_all(&ctx, &still, false))),
     );
 
     // Full canvases, as the composited decode hands them out.
