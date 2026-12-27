@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.18](https://github.com/OxideAV/oxideav-png/compare/v0.1.17...v0.1.18) - 2026-12-27
+
+### Other
+
+- Composite with alpha when an animation shows the cleared canvas
+- truecolour animations and a still through the registry
+
 ### Fixed
 
 - An animation in a colour type without alpha (greyscale, truecolour,
