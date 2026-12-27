@@ -166,6 +166,62 @@ image data), the muxer writes them back around the frames, and the
 decoder stamps the records they give — colour signal, `icc` / `exif` /
 `xmp`, the `png-*` kinds — on every frame of the animation.
 
+### Animation layers
+
+An animation is a canvas (the stream's `width × height`, the file's
+`IHDR`) and frames that each cover a rectangle of it. By default the
+decoder composites: every frame comes out as the whole canvas as
+displayed, and the encoder writes every frame it is sent as a whole
+canvas. Both sides can work on the file's own rectangles instead,
+through the framework's `image-layer` frame record (28 bytes: offset,
+own size, disposal, blending; the layout is in the `layer` module):
+
+- **Decoder option `layers`** (`CodecParameters::options`, a boolean,
+  default `false`; listed in the registry's decoder option schema).
+  With `layers=true` each frame is the `fcTL` rectangle as stored,
+  uncomposited, carrying its record; its plane holds the record's
+  `width × height`. A still has no record.
+- **Encoder.** `image-layer` is among the encoder's
+  `embedded_blob_kinds`. When the first frame of a file carries the
+  record, each frame is written as that rectangle (a frame without a
+  record is the whole canvas, left in place). One layer sent to an
+  encoder with no frame rate comes out as a *frame packet* — a still of
+  the layer's size carrying its `fcTL` — which the muxer assembles into
+  the animation with each packet's `duration`; several layers come out
+  as one APNG. Frames without a record are written exactly as before.
+
+| Record | `fcTL` |
+|---|---|
+| offset x, y | `x_offset`, `y_offset` |
+| picture width, height | `width`, `height` |
+| disposal none / background / previous | `dispose_op` 0 / 1 / 2 |
+| disposal unspecified | written as `APNG_DISPOSE_OP_NONE`; reads back as *none* |
+| blending source / over | `blend_op` 0 / 1 |
+
+APNG cannot place a frame outside its canvas: a record with a negative
+offset, or reaching past the canvas, is an encode error. Background
+disposal clears to fully transparent black, whatever `bKGD` says.
+
+What a file says once is on the container:
+
+| Fact | Demuxer | Muxer |
+|---|---|---|
+| Canvas | the stream's `width × height` | the stream's `width × height` |
+| Play count (`acTL` `num_plays`) | metadata `loop_count`: the number of **plays**, `0` = forever | the stream's `loop_count` option, else the `loop_count` metadata pair; the encoder has the same `loop_count` option |
+| Background (`bKGD`) | metadata `background_color`: `#rrggbbaa`, or `#rrrrggggbbbbaaaa` for a 16-bit colour that is not an 8-bit one widened; always opaque | the `background_color` pair (`#rrggbb` is opaque), written in the file's colour type: scaled to the bit depth, the luma for a greyscale file, the nearest `PLTE` entry for an indexed one. Alpha is not stored; a fully transparent value writes no `bKGD` |
+| Delay | each packet's `duration` | each packet's `duration` |
+
+**The default image.** When the first `fcTL` precedes the `IDAT`, the
+default image is the first frame of the animation and the first packet.
+When the `IDAT` comes first, the default image is not part of the
+animation (W3C PNG3 §4.9.1): it is the picture for readers without
+animation support, and neither the demuxer nor either decoder mode
+hands it out as a frame. On the way out, a first frame that covers the
+canvas at `0, 0` is written as the default image; any other first frame
+cannot be (a default image's `fcTL` must be the whole canvas), so the
+file gets a blank, all-zero default image outside the animation and
+every frame is an `fdAT` frame.
+
 ## Supported layouts
 
 Decode — IHDR colour type / bit depth → native `PixelFormat`:

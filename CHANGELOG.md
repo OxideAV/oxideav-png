@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Animation layers through the registry. The decoder option `layers`
+  (default off) hands out each APNG frame as the file's own `fcTL`
+  rectangle with the framework's `image-layer` frame record (offset,
+  own size, disposal, blending) instead of the composited canvas. The
+  encoder lists `image-layer` among its `embedded_blob_kinds` and
+  writes frames that carry the record as `fcTL` rectangles with their
+  offset, `dispose_op` and `blend_op`; one layer per encoder gives a
+  frame packet the muxer assembles with each packet's duration. A
+  first frame that does not cover the canvas gets a blank default
+  image outside the animation. Frames without a record are written as
+  before, byte for byte.
+- `background_color` container metadata: the demuxer reports `bKGD` as
+  `#rrggbbaa` (`#rrrrggggbbbbaaaa` for a 16-bit colour) and the muxer
+  writes the pair as a `bKGD` chunk in the file's colour type and bit
+  depth.
+- `layer` module (`LAYER_KIND`, `record_from_fctl`,
+  `fctl_from_record`) and `DecoderOptions`.
+- `layers` bench: composited and layered decode, full-canvas and
+  layered encode through the registry, with allocation counts.
+
+### Changed
+
+- The registry advertises a decoder option schema (`layers`).
+- `loop_count` is documented as the number of plays (`0` = forever) on
+  the demuxer, the muxer and the encoder, and pinned by tests on the
+  layered paths.
+
 ## [0.1.16](https://github.com/OxideAV/oxideav-png/compare/v0.1.15...v0.1.16) - 2026-12-24
 
 ### Other

@@ -218,6 +218,69 @@
   while the un-threaded API stays serial. Segmenting costs +0.01 %
   (level 1) to +0.04 % (level 6) on a 12 MP photo.
 
+### Animation layers through the registry
+
+The framework's layer model (`oxideav-image`: `LayerRecord`, kind
+`image-layer`) is read and written without depending on the gateway:
+`src/layer.rs` converts between the 28-byte record and an `fcTL`, and
+pins the exact bytes in its tests.
+
+- **Decode.** `DecoderOptions::layers` (`layers` in
+  `CodecParameters::options`; only that key is read, so options that
+  belong to others still pass through `make_decoder`). The container
+  already cuts an animation into one still per frame carrying its
+  `fcTL`; with the option the decoder returns that still with the
+  record attached and keeps no canvas. Without it nothing changes: the
+  frame is rendered onto the `ApngCanvas` as before.
+- **Encode.** The first frame of a file decides. With a record, every
+  frame is a region (`FrameStream::write_region`, the same pixel-stream
+  writer `encode_apng_frames` uses, so an indexed interlaced layered
+  file is byte-identical to the standalone region encoder's); without
+  one the full-canvas path runs unchanged and no later frame's blobs
+  are read (a record met there is reported from the failure path only).
+  `still_to_frame_packet` / `still_to_region_apng` are the two new
+  assemblies next to `still_to_apng`: both splice the already
+  compressed still, nothing is recompressed.
+- **Container.** `loop_count` is plays in both directions. `bKGD` ↔
+  `background_color` lives in `src/background.rs`; the muxer rewrites
+  the file's chunk list only when the colour differs from what the file
+  already says, so `mux.set_metadata(demux.metadata())` stays byte for
+  byte.
+
+Black-box checks (`tests/blackbox_apng_layers.rs`), each skipped when
+its tool is missing: layered files written here are played to the same
+pictures by Pillow 13 (both default-image forms, all three disposals,
+both blend modes) and by `ffmpeg` 9.0.1; animations written by `ffmpeg`
+and by Pillow come out of the `layers` option as records that play to
+the pictures those tools show for their own files; play counts agree
+both ways; a `bKGD` written by the muxer is read by ImageMagick and
+`bKGD` chunks written by ImageMagick give the expected
+`background_color`. Two observations of `ffmpeg` 9.0.1: it refuses a
+file whose default image is outside the animation, and it shows a
+full-canvas frame that is both `APNG_BLEND_OP_OVER` and
+`APNG_DISPOSE_OP_BACKGROUND` without the canvas under the frame's
+transparent pixels (Pillow and this crate show the canvas, as
+§11.3.6.2 orders the steps).
+
+Speed (`cargo bench --bench layers`; 24 frames on a 512×512 RGBA
+canvas, one full frame and 23 sprites of 96×96; release, one thread,
+medians of eight interleaved runs of the builds before and after on a
+machine under load, run-to-run spread about 10 %):
+
+| Case | Before | After | Allocations | Bytes asked for |
+|---|---:|---:|---:|---:|
+| demux + decode, composited (default) | 4.41 ms | 4.40 ms | 603 → 603 | 36 505 442 → 36 505 442 |
+| demux + decode, `layers` | — | 3.5–4.3 ms | 671 | 10 014 866 |
+| encode, 24 full canvases (default) | 118.0 ms | 118.8 ms | 5297 → 5297 | 62 139 377 → 62 139 393 |
+| encode, the 24 layers | — | 9–12 ms | 1059 | 15 233 688 |
+
+The default paths do the same work as before: the decoder tests one
+flag per packet, and the encoder looks for the record in the blob list
+it already decodes for the first frame of a file. The 16 bytes are the
+encoder's own state, once per encoder. Layered decode saves the canvas
+copy each composited frame is (26 MB of the 36); its 68 extra
+allocations come with attaching the 24 records.
+
 ### Metadata round-trip
 
 - `sBIT` (significant bits, RFC 2083 §4.2.6) — per-channel; variant matches
