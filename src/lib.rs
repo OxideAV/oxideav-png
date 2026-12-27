@@ -159,6 +159,8 @@ trait-side `Decoder` / `Encoder` call the standalone functions.
 
 mod api;
 pub mod apng;
+#[cfg(feature = "registry")]
+mod background;
 pub mod chunk;
 #[cfg(feature = "registry")]
 pub mod container;
@@ -169,6 +171,8 @@ pub mod error;
 pub mod filter;
 pub mod gamma;
 pub mod image;
+#[cfg(feature = "registry")]
+pub mod layer;
 pub mod metadata;
 #[cfg(feature = "registry")]
 mod native;
@@ -253,7 +257,7 @@ pub use srgb::{
 // without dragging in `oxideav-core`.
 #[cfg(feature = "registry")]
 pub use registry::{
-    __oxideav_entry, PngDecoder, PngEncoder, decode_png_to_frame, encode_single,
+    __oxideav_entry, DecoderOptions, PngDecoder, PngEncoder, decode_png_to_frame, encode_single,
     encode_single_with_options, from_color_signal, make_decoder, make_encoder, metadata_blobs,
     register, register_codecs, register_containers, to_color_signal, to_core_pixel_format,
 };

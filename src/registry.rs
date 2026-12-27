@@ -35,10 +35,15 @@ use oxideav_core::{
 use crate::decoder::CODEC_ID_STR;
 use crate::encoder::{
     EncodeOptions, FrameStream, StillLayout, encode_still, encode_view, still_to_apng,
+    still_to_frame_packet, still_to_region_apng,
 };
 use crate::error::PngError;
 use crate::image::{ColorInfo, ColorRange, ImageRef, Metadata, Palette, PngImage, PngPixelFormat};
+use crate::layer::{LAYER_KIND, fctl_from_record, record_from_fctl};
 use crate::options::DecodeOptions;
+
+/// The blob kind of the `image-layer` frame record ([`crate::layer`]).
+const LAYER: BlobKind = BlobKind::from_static(LAYER_KIND);
 
 /// Convert a [`PngError`] into the framework-shared
 /// `oxideav_core::Error` so trait impls in this crate can use `?` on
@@ -694,6 +699,63 @@ impl CodecOptionsStruct for EncodeOptions {
     }
 }
 
+// ---- Decoder options ----
+
+/// Options of the registry decoder, read from
+/// `CodecParameters::options`.
+///
+/// | option | value | default |
+/// |---|---|---|
+/// | `layers` | `true`: an animation frame comes out as the file's own `fcTL` rectangle with its `image-layer` record ([`crate::layer`]) instead of the composited canvas | `false` |
+///
+/// Other keys of `CodecParameters::options` are not the decoder's and
+/// are left unread, as before the decoder had options.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DecoderOptions {
+    /// Hand out each animation frame as a layer of the canvas: the
+    /// pixels of its `fcTL` region, uncomposited, with the region's
+    /// offset, size, `dispose_op` and `blend_op` as the frame's
+    /// `image-layer` blob. The stream's `width × height` stays the
+    /// canvas; a frame's plane holds the record's size. A still, and
+    /// the default image of a packet that is a whole file, come out as
+    /// they do without the option, with no record.
+    pub layers: bool,
+}
+
+impl DecoderOptions {
+    /// The defaults: composited frames.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set [`Self::layers`].
+    pub fn with_layers(mut self, layers: bool) -> Self {
+        self.layers = layers;
+        self
+    }
+}
+
+impl CodecOptionsStruct for DecoderOptions {
+    const SCHEMA: &'static [OptionField] = &[OptionField {
+        name: "layers",
+        kind: OptionKind::Bool,
+        default: OptionValue::Bool(false),
+        help: "Hand out each animation frame as the file's own fcTL \
+               rectangle, uncomposited, with its offset, size, dispose_op \
+               and blend_op as the frame's `image-layer` metadata blob \
+               (the stream's width × height is the canvas). false (the \
+               default) = every frame is the whole canvas as displayed.",
+    }];
+    fn apply(&mut self, key: &str, v: &OptionValue) -> oxideav_core::Result<()> {
+        match key {
+            "layers" => self.layers = v.as_bool()?,
+            _ => unreachable!("guarded by SCHEMA"),
+        }
+        Ok(())
+    }
+}
+
 // ---- Decoder trait impl + factory ----
 
 /// Factory for the `Decoder` trait impl — registered in the codec
@@ -709,7 +771,17 @@ pub fn make_decoder(params: &CodecParameters) -> oxideav_core::Result<Box<dyn De
         .and_then(|b| crate::decoder::Ihdr::parse(b).ok())
         .map(|h| (h.width, h.height))
         .or(params.width.zip(params.height));
+    // Only the decoder's own keys are read: the stream's options may
+    // carry others (the container's, a caller's for another decoder).
+    let layers = match params.options.get("layers") {
+        Some(v) => {
+            parse_options::<DecoderOptions>(&oxideav_core::CodecOptions::new().set("layers", v))?
+                .layers
+        }
+        None => false,
+    };
     Ok(Box::new(PngDecoder {
+        layers,
         codec_id: params.codec_id.clone(),
         pending: None,
         eof: false,
@@ -737,8 +809,14 @@ pub fn make_decoder(params: &CodecParameters) -> oxideav_core::Result<Box<dyn De
 /// returns. The canvas starts cleared at the frame whose `fcTL` carries
 /// sequence number 0 (the first frame of a file, §4.9.2) and after
 /// `flush`.
+///
+/// Under the `layers` option ([`DecoderOptions`]) nothing is rendered:
+/// each frame packet comes out as its own `fcTL` rectangle carrying
+/// the `image-layer` record ([`crate::layer`]), and no canvas is kept.
 pub struct PngDecoder {
     codec_id: CodecId,
+    /// [`DecoderOptions::layers`].
+    layers: bool,
     pending: Option<Packet>,
     eof: bool,
     /// Canvas `width × height` from the stream parameters.
@@ -778,6 +856,9 @@ impl PngDecoder {
         let Some(fctl) = fctl else {
             return Ok(png_image_into_video_frame(image, pkt.pts, Some(native)));
         };
+        if self.layers {
+            return self.layer_frame(&fctl, image, native, pkt.pts);
+        }
         let (width, height) = self.canvas_size.unwrap_or((
             fctl.x_offset.saturating_add(fctl.width),
             fctl.y_offset.saturating_add(fctl.height),
@@ -813,6 +894,45 @@ impl PngDecoder {
         whole.palette = image.palette;
         whole.transparency = image.transparency;
         Ok(png_image_into_video_frame(whole, pkt.pts, Some(native)))
+    }
+
+    /// An animation frame as a layer: `image` (the packet's still, the
+    /// frame's own rectangle) with the `image-layer` record of `fctl`,
+    /// and the file-level side information of the animation's first
+    /// frame packet.
+    fn layer_frame(
+        &mut self,
+        fctl: &crate::apng::Fctl,
+        mut image: PngImage,
+        mut native: Vec<MetadataBlob>,
+        pts: Option<i64>,
+    ) -> Result<VideoFrame, PngError> {
+        // "This region may not fall outside of the default image"
+        // (W3C PNG3 §11.3.6.2): refused, as the composited path does.
+        match self.canvas_size {
+            Some((w, h)) => fctl.validate_within_canvas(w, h)?,
+            // No canvas to hold the region to: the record's offsets
+            // are signed.
+            None => fctl.validate_within_canvas(i32::MAX as u32, i32::MAX as u32)?,
+        }
+        if image.width() != fctl.width || image.height() != fctl.height {
+            return Err(PngError::invalid(format!(
+                "APNG: frame is {}x{}, its fcTL region is {}x{}",
+                image.width(),
+                image.height(),
+                fctl.width,
+                fctl.height
+            )));
+        }
+        if fctl.sequence_number == 0 {
+            self.animation_side = Some((image.color, image.metadata.clone(), native.clone()));
+        } else if let Some((color, metadata, side_native)) = &self.animation_side {
+            image.color = *color;
+            image.metadata = metadata.clone();
+            native = side_native.clone();
+        }
+        native.push(MetadataBlob::new(LAYER, record_from_fctl(fctl).to_vec()));
+        Ok(png_image_into_video_frame(image, pts, Some(native)))
     }
 }
 
@@ -916,6 +1036,26 @@ pub fn make_encoder(params: &CodecParameters) -> oxideav_core::Result<Box<dyn En
 /// PNG `Encoder` trait impl. Emits a single PNG (one frame) or an APNG
 /// (more frames, or a frame rate set) on flush.
 ///
+/// A frame carrying an `image-layer` record ([`crate::layer`]) is a
+/// layer of the stream's `width × height` canvas: its plane holds the
+/// record's `width × height` and it is written as that `fcTL` region
+/// with the record's offset, `dispose_op` and `blend_op`. The first
+/// frame of a file decides: when it carries the record, every frame of
+/// the file is read for one (a frame without it is the whole canvas,
+/// `APNG_DISPOSE_OP_NONE` / `APNG_BLEND_OP_SOURCE`); when it does not,
+/// the file is written from full canvases as before and no later frame
+/// is looked at for a record. What comes out of a layered file:
+///
+/// * one frame, no frame rate on the stream: a *frame packet* — the
+///   still of the frame's own size carrying its `fcTL` and no `acTL`,
+///   the packet the container's demuxer produces and its muxer
+///   assembles animations from (with each packet's own `duration`);
+/// * otherwise an APNG. A first frame covering the canvas at `0, 0` is
+///   the default image (`fcTL` before `IDAT`). Any other first frame
+///   cannot be (the `fcTL` of a default image must be the whole canvas,
+///   W3C PNG3 §11.3.6.2): the file then gets a blank default image
+///   outside the animation and every frame is an `fdAT` frame.
+///
 /// Each frame is compressed in `send_frame`, read in place from the
 /// caller's frame, so the encoder holds compressed frames, never a copy
 /// of a frame's pixels. A frame that cannot be encoded fails the whole
@@ -984,7 +1124,7 @@ impl Encoder for PngEncoder {
                 return Err(e.into_error().into());
             }
             // Produce output now if we haven't already.
-            self.finalize();
+            self.finalize()?;
             if let Some(p) = self.pending_out.pop_front() {
                 return Ok(p);
             }
@@ -999,7 +1139,7 @@ impl Encoder for PngEncoder {
             return Err(e.into_error().into());
         }
         if self.pending_out.is_empty() {
-            self.finalize();
+            self.finalize()?;
         }
         Ok(())
     }
@@ -1028,6 +1168,20 @@ struct PendingFile {
     frames: u32,
     /// Frame 0's timestamp: the packet's.
     pts: Option<i64>,
+    /// Frame 0's `fcTL` (sequence 0) when the frame carries an
+    /// `image-layer` record: the file is written as layers.
+    first_layer: Option<crate::apng::Fctl>,
+}
+
+impl PendingFile {
+    /// `true` when frame 0 is a layer that cannot be the default image
+    /// (it does not cover the canvas at `0, 0`), so that its pixels go
+    /// in an `fdAT` behind a blank default image.
+    fn first_in_fdat(&self, canvas_width: u32, canvas_height: u32) -> bool {
+        self.first_layer.as_ref().is_some_and(|f| {
+            (f.x_offset, f.y_offset, f.width, f.height) != (0, 0, canvas_width, canvas_height)
+        })
+    }
 }
 
 /// Per-frame `fcTL` delay in centiseconds: from the stream's frame
@@ -1093,10 +1247,22 @@ impl PngEncoder {
             let (mut palette, mut metadata) = (None, None);
             let frame_blobs = frame.blobs();
             let stream_blobs = self.output_params.blobs();
+            // A layer record makes the frame a region of the canvas:
+            // its plane is the record's size.
+            let first_layer = match frame_blobs.iter().find(|b| b.is(&LAYER)) {
+                Some(b) => Some(
+                    fctl_from_record(&b.data, self.width, self.height)?
+                        .with_delay(delay_cs(self.frame_rate), 100),
+                ),
+                None => None,
+            };
+            let (width, height) = first_layer
+                .as_ref()
+                .map_or((self.width, self.height), |f| (f.width, f.height));
             let image = video_frame_view(
                 frame,
-                self.width,
-                self.height,
+                width,
+                height,
                 self.pix,
                 &self.palette,
                 &frame_blobs,
@@ -1119,6 +1285,7 @@ impl PngEncoder {
                 later_frames: Vec::new(),
                 frames: 1,
                 pts: frame.pts,
+                first_layer,
             });
             return Ok(());
         };
@@ -1126,7 +1293,44 @@ impl PngEncoder {
             .image_planes()
             .first()
             .ok_or_else(|| PngError::invalid("PNG encoder: frame has no planes"))?;
-        let image = ImageRef::plane(self.width, self.height, self.pix, plane.stride, &plane.data)?;
+        if file.first_layer.is_some() {
+            // A layered file: this frame's own record, else the whole
+            // canvas left in place.
+            let fctl = match frame.blob(&LAYER) {
+                Some(b) => fctl_from_record(&b.data, self.width, self.height)?,
+                None => crate::apng::Fctl::new(0, self.width, self.height),
+            };
+            // Frame 0 took sequence 0 (its fcTL, before the IDAT) or 0
+            // and 1 (fcTL and fdAT, behind a blank default image).
+            let base = u32::from(file.first_in_fdat(self.width, self.height));
+            let mut fctl = fctl.with_delay(delay_cs(self.frame_rate), 100);
+            fctl.sequence_number = 2 * file.frames - 1 + base;
+            let image =
+                ImageRef::plane(fctl.width, fctl.height, self.pix, plane.stride, &plane.data)?;
+            file.stream.write_region(
+                &mut file.later_frames,
+                &image,
+                &self.opts,
+                self.threads,
+                &fctl,
+            )?;
+            file.frames += 1;
+            return Ok(());
+        }
+        let image = ImageRef::plane(self.width, self.height, self.pix, plane.stride, &plane.data)
+            .map_err(|e| {
+            // Looked for on the failure path only: a full-canvas
+            // file reads no frame's blobs after the first.
+            if frame.blob(&LAYER).is_some() {
+                PngError::invalid(
+                    "PNG encoder: frame carries an image-layer record but the first \
+                         frame of the file carried none; a layered file starts with a \
+                         layer (attach the record to every frame)",
+                )
+            } else {
+                e
+            }
+        })?;
         // Frame n's fcTL carries sequence 2n - 1 and its fdAT 2n; frame
         // 0's fcTL is sequence 0 (W3C PNG3 §4.9.2).
         let sequence = 2 * file.frames - 1;
@@ -1144,30 +1348,44 @@ impl PngEncoder {
     }
 
     /// Turn the pending file, if any, into a packet: the still when one
-    /// frame was sent and no frame rate was set, else the APNG of every
-    /// frame.
-    fn finalize(&mut self) {
+    /// frame was sent and no frame rate was set (a frame packet when
+    /// that frame is a layer), else the APNG of every frame.
+    fn finalize(&mut self) -> Result<(), PngError> {
         let Some(file) = self.pending.take() else {
-            return;
+            return Ok(());
         };
-        let bytes = if file.frames > 1 || self.animated_hint {
-            still_to_apng(
+        let animation = file.frames > 1 || self.animated_hint;
+        let bytes = match &file.first_layer {
+            Some(first) if !animation => still_to_frame_packet(&file.still, &file.layout, first),
+            Some(first) if file.first_in_fdat(self.width, self.height) => still_to_region_apng(
+                &file.still,
+                &file.layout,
+                self.width,
+                self.height,
+                &file.later_frames,
+                file.frames,
+                self.opts.num_plays,
+                first,
+            )?,
+            first if animation => still_to_apng(
                 &file.still,
                 &file.layout,
                 &file.later_frames,
                 file.frames,
                 self.opts.num_plays,
-                delay_cs(self.frame_rate),
-                100,
-            )
-        } else {
-            file.still
+                &first.unwrap_or_else(|| {
+                    crate::apng::Fctl::new(0, self.width, self.height)
+                        .with_delay(delay_cs(self.frame_rate), 100)
+                }),
+            ),
+            _ => file.still,
         };
         let mut pkt = Packet::new(0, self.time_base, bytes);
         pkt.pts = file.pts;
         pkt.dts = pkt.pts;
         pkt.flags.keyframe = true;
         self.pending_out.push_back(pkt);
+        Ok(())
     }
 }
 
@@ -1243,11 +1461,13 @@ pub fn register_codecs(reg: &mut CodecRegistry) {
         // `iCCP`, `eXIf` and the `XML:com.adobe.xmp` `iTXt` (W3C PNG3
         // §11.3.2.4 / §11.3.4.5 / §11.3.3.4), then the format-native
         // `png-<chunk>` kinds (`crate::native`); every other kind has no
-        // PNG chunk and is dropped.
+        // PNG chunk and is dropped. `image-layer` is a frame's place on
+        // the animation canvas, written as its `fcTL` (`crate::layer`).
         .with_embedded_blob_kinds(
             [BlobKind::ICC, BlobKind::EXIF, BlobKind::XMP]
                 .into_iter()
                 .chain(crate::native::native_kinds())
+                .chain([LAYER])
                 .collect(),
         );
     reg.register(
@@ -1255,7 +1475,8 @@ pub fn register_codecs(reg: &mut CodecRegistry) {
             .capabilities(caps)
             .decoder(make_decoder)
             .encoder(make_encoder)
-            .encoder_options::<EncodeOptions>(),
+            .encoder_options::<EncodeOptions>()
+            .decoder_options::<DecoderOptions>(),
     );
 }
 

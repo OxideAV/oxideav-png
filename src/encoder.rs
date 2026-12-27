@@ -2160,14 +2160,44 @@ impl FrameStream {
             threads,
         )
     }
+
+    /// Append one frame after the first as the region `fctl` names:
+    /// `fctl` as given (its sequence number included), then `image` —
+    /// `fctl.width × fctl.height` pixels in the stream's layout — in an
+    /// `fdAT` numbered `fctl.sequence_number + 1`. Every IHDR property
+    /// but the size is the stream's (W3C PNG3 §11.3.6.3).
+    pub(crate) fn write_region(
+        &self,
+        out: &mut Vec<u8>,
+        image: &ImageRef<'_>,
+        opts: &EncodeOptions,
+        threads: usize,
+        fctl: &crate::apng::Fctl,
+    ) -> Result<()> {
+        let sub_ihdr = Ihdr {
+            width: image.width,
+            height: image.height,
+            ..self.ihdr
+        };
+        write_chunk(out, b"fcTL", &fctl.to_bytes());
+        write_pixel_stream(
+            out,
+            b"fdAT",
+            &(fctl.sequence_number + 1).to_be_bytes(),
+            image,
+            &sub_ihdr,
+            region_row_bytes(&sub_ihdr, image.width),
+            opts,
+            self.level,
+            threads,
+        )
+    }
 }
 
 /// Where the parts of a still PNG lie in the buffer it was written to,
-/// recorded at [`write_png`]'s cut points, plus the canvas size.
+/// recorded at [`write_png`]'s cut points.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct StillLayout {
-    width: u32,
-    height: u32,
     /// End of the `IHDR` chunk.
     ihdr_end: usize,
     /// Start of the `IDAT` chunk.
@@ -2184,8 +2214,6 @@ pub(crate) fn encode_still(
     threads: usize,
 ) -> Result<(Vec<u8>, StillLayout)> {
     let mut layout = StillLayout {
-        width: image.width,
-        height: image.height,
         ihdr_end: 0,
         idat_start: 0,
         idat_end: 0,
@@ -2203,12 +2231,13 @@ pub(crate) fn encode_still(
     Ok((still, layout))
 }
 
-/// Turn a still from [`encode_still`] into the full-canvas APNG of
-/// `num_frames` frames whose first frame is that image: `acTL` after
-/// the `IHDR`, the first frame's `fcTL` (sequence 0, `delay_num /
-/// delay_den`) before the `IDAT`, and `later_frames` (the `fcTL` /
-/// `fdAT` pairs of the other frames, as [`FrameStream::write_frame`]
-/// writes them) after it. The result is the file
+/// Turn a still from [`encode_still`] into the APNG of `num_frames`
+/// frames whose first frame is that image, covering the canvas: `acTL`
+/// after the `IHDR`, `first` (the first frame's `fcTL`: sequence 0,
+/// its delay, `dispose_op` and `blend_op`) before the `IDAT`, and
+/// `later_frames` (the `fcTL` / `fdAT` pairs of the other frames, as
+/// [`FrameStream::write_frame`] / [`FrameStream::write_region`] write
+/// them) after it. For full-canvas frames the result is the file
 /// [`encode_apng_threaded`] writes for the same frames, so a caller can
 /// compress each frame as it arrives and choose between a still and an
 /// animation afterwards. The still and the later frames are copied once
@@ -2219,22 +2248,117 @@ pub(crate) fn still_to_apng(
     later_frames: &[u8],
     num_frames: u32,
     num_plays: u32,
-    delay_num: u16,
-    delay_den: u16,
+    first: &crate::apng::Fctl,
 ) -> Vec<u8> {
     let actl = crate::apng::Actl::new(num_frames, num_plays);
-    let first_fctl =
-        crate::apng::Fctl::new(0, layout.width, layout.height).with_delay(delay_num, delay_den);
     // acTL and fcTL chunks: 12 bytes of framing plus 8 and 26 of data.
     let mut out = Vec::with_capacity(still.len() + 20 + 38 + later_frames.len());
     out.extend_from_slice(&still[..layout.ihdr_end]);
     write_chunk(&mut out, b"acTL", &actl.to_bytes());
     out.extend_from_slice(&still[layout.ihdr_end..layout.idat_start]);
-    write_chunk(&mut out, b"fcTL", &first_fctl.to_bytes());
+    write_chunk(&mut out, b"fcTL", &first.to_bytes());
     out.extend_from_slice(&still[layout.idat_start..layout.idat_end]);
     out.extend_from_slice(later_frames);
     out.extend_from_slice(&still[layout.idat_end..]);
     out
+}
+
+/// A still from [`encode_still`] as one animation frame on its own:
+/// the still with `fctl` (the frame's region, delay and ops) as a chunk
+/// after its `IHDR`, and no `acTL` — the packet the container's
+/// demuxer cuts an animation into and its muxer assembles one from. A
+/// PNG reader shows it as the still it is.
+pub(crate) fn still_to_frame_packet(
+    still: &[u8],
+    layout: &StillLayout,
+    fctl: &crate::apng::Fctl,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(still.len() + 38);
+    out.extend_from_slice(&still[..layout.ihdr_end]);
+    write_chunk(&mut out, b"fcTL", &fctl.to_bytes());
+    out.extend_from_slice(&still[layout.ihdr_end..]);
+    out
+}
+
+/// [`still_to_apng`] for a first frame that is a region of a
+/// `canvas_width × canvas_height` canvas rather than the whole of it.
+/// The `fcTL` of a default image must name the whole canvas (W3C PNG3
+/// §11.3.6.2), so the file gets a default image that "is not part of
+/// the animation" (§4.9.1) — blank, every sample zero — and the still's
+/// pixel stream becomes the first frame's `fdAT`: `IHDR` (the canvas),
+/// `acTL`, the still's leading chunks, the blank `IDAT`, `first`
+/// (sequence 0), the `fdAT` (sequence 1), `later_frames` (numbered
+/// from 2), the still's trailing chunks.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn still_to_region_apng(
+    still: &[u8],
+    layout: &StillLayout,
+    canvas_width: u32,
+    canvas_height: u32,
+    later_frames: &[u8],
+    num_frames: u32,
+    num_plays: u32,
+    first: &crate::apng::Fctl,
+) -> Result<Vec<u8>> {
+    // The still's IHDR body: after the signature and the chunk's
+    // length and type.
+    let ihdr_body = PNG_MAGIC.len() + 8;
+    let canvas = Ihdr {
+        width: canvas_width,
+        height: canvas_height,
+        ..Ihdr::parse(&still[ihdr_body..layout.ihdr_end - 4])?
+    };
+    let actl = crate::apng::Actl::new(num_frames, num_plays);
+    let blank = zero_image_idat(&canvas)?;
+    let mut out = Vec::with_capacity(still.len() + blank.len() + 82 + later_frames.len());
+    out.extend_from_slice(&PNG_MAGIC);
+    write_chunk(&mut out, b"IHDR", &canvas.to_bytes());
+    write_chunk(&mut out, b"acTL", &actl.to_bytes());
+    out.extend_from_slice(&still[layout.ihdr_end..layout.idat_start]);
+    write_chunk(&mut out, b"IDAT", &blank);
+    write_chunk(&mut out, b"fcTL", &first.to_bytes());
+    // The IDAT chunk's data, between its length + type and its CRC.
+    let mut fdat = ChunkWriter::begin(&mut out, b"fdAT");
+    fdat.write(&(first.sequence_number + 1).to_be_bytes());
+    fdat.write(&still[layout.idat_start + 8..layout.idat_end - 4]);
+    fdat.finish()?;
+    out.extend_from_slice(later_frames);
+    out.extend_from_slice(&still[layout.idat_end..]);
+    Ok(out)
+}
+
+/// The zlib stream of a `canvas`-sized image whose samples are all zero
+/// (fully transparent black for the alpha formats): the hidden default
+/// image an APNG needs when its first frame does not cover the whole
+/// canvas (the default image's `fcTL` must be the IHDR size at 0, 0,
+/// W3C PNG3 §11.3.6.2, and a default image without an `fcTL` "is not
+/// part of the animation", §4.9.1).
+pub(crate) fn zero_image_idat(canvas: &Ihdr) -> Result<Vec<u8>> {
+    /// `len` zero bytes (every filter byte 0 = None, every sample 0),
+    /// handed to the compressor a piece at a time: the canvas size is
+    /// the file's word, so the stream is never held uncompressed.
+    struct Zeros(u64);
+    impl SegmentSource for Zeros {
+        fn segment_count(&self) -> usize {
+            1
+        }
+        fn feed(&self, _index: usize, sink: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
+            static PIECE: [u8; 1 << 16] = [0u8; 1 << 16];
+            let mut left = self.0;
+            while left > 0 {
+                let n = left.min(PIECE.len() as u64) as usize;
+                sink(&PIECE[..n])?;
+                left -= n as u64;
+            }
+            Ok(())
+        }
+    }
+    // The filtered-stream size the header implies, both interlace
+    // layouts: the size the decoder bounds its inflate by.
+    let len = canvas.expected_filtered_len()?;
+    let mut out = Vec::new();
+    compress_zlib(&Zeros(len), 9, 1, &mut |b| out.extend_from_slice(b))?;
+    Ok(out)
 }
 
 // ---- Region-aware APNG encode ------------------------------------------

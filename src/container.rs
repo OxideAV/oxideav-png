@@ -29,7 +29,22 @@
 //! `("loop_count", n)` metadata pair; the muxer writes `num_plays` from
 //! the stream's `loop_count` option, else from a `loop_count` pair handed
 //! to `Muxer::set_metadata` (W3C PNG3 §11.3.6.1: the number of plays,
-//! `0` = indefinitely).
+//! `0` = indefinitely). The value is the number of plays in both
+//! directions, never a count of repeats.
+//!
+//! Background: a `bKGD` chunk is the `("background_color", "#rrggbbaa")`
+//! pair of `Demuxer::metadata`, and the muxer writes that pair from
+//! `Muxer::set_metadata` as a `bKGD` chunk in the file's colour type
+//! (see `crate::background` for the value and the conversions).
+//!
+//! The default image: when the first `fcTL` precedes the `IDAT`, the
+//! default image is the animation's first frame and comes out as the
+//! first packet. When the `IDAT` precedes every `fcTL`, the default
+//! image "is not part of the animation" (W3C PNG3 §4.9.1): it is not
+//! a frame, no packet carries it, and the stream is the `fdAT` frames
+//! only. The muxer writes the first form when its first frame covers
+//! the canvas at `0, 0`, else the second with a blank (all-zero) default
+//! image, since the `fcTL` of a default image must be the whole canvas.
 //!
 //! Timing: an `fcTL` delay is the rational `delay_num / delay_den`
 //! seconds (W3C PNG3 §11.3.6.1; `delay_den = 0` means 100). The demuxer
@@ -201,6 +216,13 @@ fn open_demuxer(
     let mut metadata: Vec<(String, String)> = Vec::new();
     if let Some(lc) = loop_count {
         metadata.push(("loop_count".into(), lc.to_string()));
+    }
+    // The `bKGD` colour (see `crate::background`).
+    if let Some(rgba) = crate::background::rgba_of(&chunks, &ihdr) {
+        metadata.push((
+            crate::background::KEY.into(),
+            crate::background::format(rgba),
+        ));
     }
     // The text chunks as string metadata (see `crate::textmeta`).
     metadata.extend(crate::textmeta::pairs_from_chunks(&chunks));
@@ -587,6 +609,7 @@ fn open_muxer(output: Box<dyn WriteSeek>, streams: &[StreamInfo]) -> Result<Box<
         trailer_written: false,
         loop_count,
         metadata_loop_count: None,
+        background: None,
         text_pairs: Vec::new(),
     }))
 }
@@ -621,6 +644,9 @@ struct PngMuxer {
     loop_count: Option<u32>,
     /// `loop_count` from [`Muxer::set_metadata`].
     metadata_loop_count: Option<u32>,
+    /// `background_color` from [`Muxer::set_metadata`], as straight
+    /// 16-bit RGBA.
+    background: Option<[u16; 4]>,
     /// The other pairs from [`Muxer::set_metadata`] that PNG can store
     /// as text chunks.
     text_pairs: Vec<(String, String)>,
@@ -672,6 +698,10 @@ impl Muxer for PngMuxer {
                 None => self.frames[0].data.clone(),
             }
         };
+        let file = match self.background {
+            Some(rgba) => crate::background::apply(&file, rgba)?,
+            None => file,
+        };
         if self.text_pairs.is_empty() {
             self.output.write_all(&file)?;
         } else {
@@ -683,7 +713,9 @@ impl Muxer for PngMuxer {
         Ok(())
     }
 
-    /// Stores `loop_count` (the APNG `acTL` `num_plays`) and every
+    /// Stores `loop_count` (the APNG `acTL` `num_plays`: plays, `0` =
+    /// forever), `background_color` (written as the `bKGD` chunk, see
+    /// `crate::background`) and every
     /// pair whose key PNG can spell as a text keyword — the
     /// predefined keywords under the framework's names (`title`,
     /// `artist`, `description`, `copyright`, `date`, `software`,
@@ -696,10 +728,13 @@ impl Muxer for PngMuxer {
     /// changes nothing.
     fn set_metadata(&mut self, metadata: &[(String, String)]) -> Result<()> {
         self.metadata_loop_count = None;
+        self.background = None;
         self.text_pairs.clear();
         for (k, v) in metadata {
             if k == "loop_count" {
                 self.metadata_loop_count = Some(parse_loop_count(v)?);
+            } else if k == crate::background::KEY {
+                self.background = Some(crate::background::parse(v)?);
             } else if crate::textmeta::carries_key(k) {
                 self.text_pairs.push((k.clone(), v.clone()));
             }
@@ -708,7 +743,7 @@ impl Muxer for PngMuxer {
     }
 
     fn carries_metadata_key(&self, key: &str) -> bool {
-        key == "loop_count" || crate::textmeta::carries_key(key)
+        key == "loop_count" || key == crate::background::KEY || crate::textmeta::carries_key(key)
     }
 }
 
@@ -735,46 +770,6 @@ fn with_num_plays(file: &[u8], plays: u32) -> Result<Vec<u8>> {
         }
         pos = end;
     }
-    Ok(out)
-}
-
-/// The zlib stream of a `canvas`-sized image whose samples are all zero
-/// (fully transparent black for the alpha formats): the hidden default
-/// image an APNG needs when its first frame does not cover the whole
-/// canvas (the default image's `fcTL` must be the IHDR size at 0, 0,
-/// W3C PNG3 §11.3.6.2, and a default image without an `fcTL` "is not
-/// part of the animation", §4.9.1).
-fn zero_image_idat(canvas: &Ihdr) -> Result<Vec<u8>> {
-    use crate::zstream::{SegmentSource, compress_zlib};
-
-    /// `len` zero bytes (every filter byte 0 = None, every sample 0),
-    /// handed to the compressor a piece at a time: the canvas size is
-    /// the file's word, so the stream is never held uncompressed.
-    struct Zeros(u64);
-    impl SegmentSource for Zeros {
-        fn segment_count(&self) -> usize {
-            1
-        }
-        fn feed(
-            &self,
-            _index: usize,
-            sink: &mut dyn FnMut(&[u8]) -> crate::error::Result<()>,
-        ) -> crate::error::Result<()> {
-            static PIECE: [u8; 1 << 16] = [0u8; 1 << 16];
-            let mut left = self.0;
-            while left > 0 {
-                let n = left.min(PIECE.len() as u64) as usize;
-                sink(&PIECE[..n])?;
-                left -= n as u64;
-            }
-            Ok(())
-        }
-    }
-    // The filtered-stream size the header implies, both interlace
-    // layouts: the size the decoder bounds its inflate by.
-    let len = canvas.expected_filtered_len()?;
-    let mut out = Vec::new();
-    compress_zlib(&Zeros(len), 9, 1, &mut |b| out.extend_from_slice(b))?;
     Ok(out)
 }
 
@@ -920,7 +915,11 @@ fn merge_still_packets_to_apng(
         write_chunk(&mut out, ty, data);
     }
     if !first_is_default {
-        write_chunk(&mut out, b"IDAT", &zero_image_idat(&canvas_ihdr)?);
+        write_chunk(
+            &mut out,
+            b"IDAT",
+            &crate::encoder::zero_image_idat(&canvas_ihdr)?,
+        );
     }
 
     let mut seq: u32 = 0;
